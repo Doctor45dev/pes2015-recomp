@@ -1,0 +1,39 @@
+# PES 2015 (PC, 32-bit, DirectX 9) — configuração de jogo do recomp-kit.
+#
+# Só metadados. Nenhum binário ou dado do jogo vive aqui. O executável é
+# conferido pelo sha256 antes de ser aceito pelo tools/setup.py.
+
+[game]
+id = "pes2015"
+name = "Pro Evolution Soccer 2015"
+app_name = "PES 2015 Recomp"
+bundle_id = "dev.recomp.pes2015"
+executable = "PES2015.exe"
+sha256 = "eecc44bf51d77d6e42557d114f52607c402faa6859c50b24a17c5db6957a6074"
+image_base = 0x00400000
+entry_point = 0x00e647f8
+guest_root = 'C:\PES2015'
+developer_exe = "original/PES2015.exe"
+# Windows 7 SP1 (6.1.7601): o exe declara subsystem 5.1, mas o runtime do
+# VS2010 e o DX9 do jogo esperam a API NT 6.x disponível.
+windows_version = "6.1"
+guest_size = 0x20000000
+
+[translate]
+# Onde o Ghidra exporta functions.tsv + functions/<addr>.asm (ver tools/setup.py).
+listings = "analysis/decompiled/PES2015.exe"
+globals = "globals.toml"
+# Endereço de escrita usado pelos atalhos de contador de animação do kit.
+# Zona de .data do exe; sem hooks ativos ainda, é só um slot válido.
+animation_counter = 0x024a9000
+volatile_reads = []
+entry_points = []
+
+[system]
+desktop = "1280x720"
+memory_mb = 1024
+
+[d3d9.adapter]
+vendor_id = 0x1002
+device_id = 0x1638
+description = "Recomp-kit D3D9 (Vulkan)"

@@ -1,0 +1,207 @@
+name: build-apk
+
+# Pipeline completo na nuvem: Ghidra headless -> traducao x86->C -> CMake/NDK
+# -> Gradle -> APK arm64. O celular so baixa o artifact.
+#
+# Entradas:
+#   - release privado chamado "input" com o asset PES2015.exe
+#   - este repo com game.toml (hash do exe) e globals.toml
+
+on:
+  workflow_dispatch:
+    inputs:
+      allow_unmodelled:
+        description: "Motivo para traduzir instrucoes nao modeladas como trap (vazio = recusa)"
+        required: false
+        default: "primeira passada PES 2015"
+  push:
+    branches: [main]
+    paths:
+      - game.toml
+      - globals.toml
+      - .github/workflows/build-apk.yml
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Fixe um commit do kit para build reprodutivel (mude junto com o cache).
+  KIT_REPO: https://github.com/veritr1x/recomp-kit
+  KIT_REF: main
+  GHIDRA_VERSION: "12.1.3"
+  GHIDRA_HOME: ${{ github.workspace }}/ghidra
+  NDK_VERSION: "27.2.12479018"
+  EXE_RELEASE_TAG: input
+  EXE_ASSET: PES2015.exe
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Ghidra 12.x exige JDK 21.
+      - name: Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # ---------------- Ghidra ----------------
+      - name: Cache Ghidra
+        id: ghidra-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.GHIDRA_HOME }}
+          key: ghidra-${{ env.GHIDRA_VERSION }}
+
+      - name: Baixar Ghidra (se nao estiver em cache)
+        if: steps.ghidra-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          url=$(curl -sSL "https://api.github.com/repos/NationalSecurityAgency/ghidra/releases?per_page=40" \
+                | jq -r --arg v "Ghidra_${GHIDRA_VERSION}" \
+                  '[.[] | select(.tag_name | startswith($v)) | .assets[] | select(.name | endswith(".zip")) | .browser_download_url][0]')
+          if [ -z "$url" ] || [ "$url" = "null" ]; then
+            echo "::error::Nao achei o zip do Ghidra ${GHIDRA_VERSION} nas releases"
+            exit 1
+          fi
+          echo "baixando: $url"
+          curl -sSL "$url" -o /tmp/ghidra.zip
+          rm -rf "$GHIDRA_HOME"
+          unzip -q /tmp/ghidra.zip -d /tmp/ghidra-extract
+          mv /tmp/ghidra-extract/ghidra_* "$GHIDRA_HOME"
+          chmod +x "$GHIDRA_HOME/support/analyzeHeadless"
+          grep -q "application.version=${GHIDRA_VERSION}" "$GHIDRA_HOME/Ghidra/application.properties"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ hashFiles('.github/workflows/build-apk.yml') }}
+
+      # ---------------- Android SDK / NDK ----------------
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar NDK + plataforma
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-36" "build-tools;37.0.0" "ndk;${NDK_VERSION}"
+          test -f "${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      # ---------------- Kit (tradutor + runtime) ----------------
+      - name: Clonar recomp-kit
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$KIT_REF" "$KIT_REPO" kit
+          git -C kit rev-parse --short HEAD | sed 's/^/kit commit: /'
+
+      - name: Dependencias do tradutor
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --require-hashes --only-binary=:all: -r kit/requirements.lock
+
+      # ---------------- Executavel ----------------
+      - name: Baixar PES2015.exe do release privado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p original
+          if ! gh release view "$EXE_RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Release '$EXE_RELEASE_TAG' nao existe. Veja o README (gh release create/upload)."
+            exit 1
+          fi
+          gh release download "$EXE_RELEASE_TAG" --pattern "$EXE_ASSET" --dir original --clobber
+          ls -l original
+
+      - name: Conferir sha256 contra o game.toml
+        id: exe
+        run: |
+          set -euo pipefail
+          actual=$(sha256sum "original/$EXE_ASSET" | cut -d' ' -f1)
+          expected=$(grep -E '^sha256' game.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          echo "esperado: $expected"
+          echo "obtido:   $actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::sha256 diferente do game.toml; exe errado ou modificado."
+            exit 1
+          fi
+          echo "sha=$actual" >> "$GITHUB_OUTPUT"
+
+      # ---------------- Listings (Ghidra) ----------------
+      - name: Cache listings
+        id: listings-cache
+        uses: actions/cache@v4
+        with:
+          path: analysis
+          key: listings-${{ steps.exe.outputs.sha }}-ghidra${{ env.GHIDRA_VERSION }}
+
+      - name: Exportar listings (Ghidra headless)
+        if: steps.listings-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python kit/tools/setup.py --game-dir "$GITHUB_WORKSPACE" \
+            --install "$GITHUB_WORKSPACE/original" --ghidra-home "$GHIDRA_HOME"
+          rows=$(( $(wc -l < analysis/decompiled/PES2015.exe/functions.tsv) - 1 ))
+          echo "funcoes exportadas: $rows"
+          if [ "$rows" -lt 10000 ]; then
+            echo "::error::listing suspeito: poucas funcoes exportadas"
+            exit 1
+          fi
+
+      # ---------------- Traducao + compilacao ----------------
+      - name: Traduzir e compilar o APK
+        run: |
+          set -euo pipefail
+          python kit/tools/build.py --game-dir "$GITHUB_WORKSPACE" \
+            --target android --regenerate --no-install --jobs 4 \
+            ${ALLOW_UNMODELLED:+--allow-unmodelled "$ALLOW_UNMODELLED"}
+        env:
+          ALLOW_UNMODELLED: ${{ inputs.allow_unmodelled || 'primeira passada PES 2015' }}
+
+      - name: Localizar APK
+        id: apk
+        run: |
+          set -euo pipefail
+          apk=$(find build/android -name '*.apk' -type f | head -1)
+          if [ -z "$apk" ]; then
+            echo "::error::Gradle nao produziu APK"
+            exit 1
+          fi
+          echo "apk=$apk" >> "$GITHUB_OUTPUT"
+          ls -lh "$apk"
+
+      - name: Upload do APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pes2015-recomp-arm64
+          path: ${{ steps.apk.outputs.apk }}
+          if-no-files-found: error
+          retention-days: 14
+
+      # Diario da traducao: quais funcoes entraram, quantas ficaram como trap.
+      - name: Upload dos relatorios de traducao
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: traducao-relatorios
+          path: |
+            build/recomp/**/*.json
+            build/recomp/**/*.txt
+          if-no-files-found: ignore
+          retention-days: 14
