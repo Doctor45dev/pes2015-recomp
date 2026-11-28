@@ -117,6 +117,13 @@ jobs:
           git clone --depth 1 --branch "$KIT_REF" "$KIT_REPO" kit
           git -C kit rev-parse --short HEAD | sed 's/^/kit commit: /'
 
+      - name: Corrigir setup.py - remover -noanalysis (permite Ghidra criar funcoes)
+        run: |
+          set -euo pipefail
+          sed -i 's/-noanalysis//' kit/tools/setup.py
+          echo "Patched kit/tools/setup.py; verify:"
+          grep -n "noanalysis" kit/tools/setup.py || echo "  OK: -noanalysis removed"
+
       - name: Dependencias do tradutor
         run: |
           set -euo pipefail
