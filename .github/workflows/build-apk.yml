@@ -93,14 +93,21 @@ jobs:
           key: pip-${{ hashFiles('.github/workflows/build-apk.yml') }}
 
       # ---------------- Android SDK / NDK ----------------
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Instalar NDK + plataforma
+      - name: Instalar Android SDK + NDK (manual, nao depende do action quebrado)
         run: |
           set -euo pipefail
-          sdkmanager --install "platforms;android-36" "build-tools;37.0.0" "ndk;${NDK_VERSION}"
+          mkdir -p cmdline-tools
+          cd cmdline-tools
+          curl -sSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o cct.zip
+          unzip -q cct.zip && mv cmdline-tools latest
+          mkdir -p /opt/android-sdk/cmdline-tools && mv latest /opt/android-sdk/cmdline-tools/
+          cd ..
+          export ANDROID_SDK_ROOT=/opt/android-sdk
+          export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;37.0.0" "ndk;${NDK_VERSION}"
           test -f "${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       # ---------------- Kit (tradutor + runtime) ----------------
