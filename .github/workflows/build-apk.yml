@@ -99,11 +99,16 @@ jobs:
           key: pip-analise-${{ hashFiles('.github/workflows/build-apk.yml') }}
 
       # ---------------- Kit (so o setup.py do Ghidra) ----------------
-      - name: Clonar recomp-kit
+      - name: Clonar recomp-kit (commit fixo)
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$KIT_REF" "$KIT_REPO" kit
-          git -C kit rev-parse --short HEAD | sed 's/^/kit commit: /'
+          # --branch nao aceita SHA; busca o commit exato.
+          git init -q kit
+          git -C kit remote add origin "$KIT_REPO"
+          git -C kit fetch --depth 1 origin "$KIT_REF"
+          git -C kit checkout -q FETCH_HEAD
+          git -C kit rev-parse HEAD | sed 's/^/kit commit: /'
+          test "$(git -C kit rev-parse HEAD)" = "$KIT_REF"
 
       - name: Corrigir setup.py - remover -noanalysis (permite Ghidra criar funcoes)
         run: |
@@ -219,11 +224,16 @@ jobs:
           echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       # ---------------- Kit (tradutor + runtime) ----------------
-      - name: Clonar recomp-kit
+      - name: Clonar recomp-kit (commit fixo)
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$KIT_REF" "$KIT_REPO" kit
-          git -C kit rev-parse --short HEAD | sed 's/^/kit commit: /'
+          # --branch nao aceita SHA; busca o commit exato.
+          git init -q kit
+          git -C kit remote add origin "$KIT_REPO"
+          git -C kit fetch --depth 1 origin "$KIT_REF"
+          git -C kit checkout -q FETCH_HEAD
+          git -C kit rev-parse HEAD | sed 's/^/kit commit: /'
+          test "$(git -C kit rev-parse HEAD)" = "$KIT_REF"
 
       - name: Corrigir setup.py - remover -noanalysis (permite Ghidra criar funcoes)
         run: |
