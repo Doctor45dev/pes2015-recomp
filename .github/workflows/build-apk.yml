@@ -1,11 +1,13 @@
 name: build-apk
 
-# Pipeline completo na nuvem: Ghidra headless -> traducao x86->C -> CMake/NDK
-# -> Gradle -> APK arm64. O celular so baixa o artifact.
+# Pipeline completo na nuvem, dividido em 2 jobs para nao repetir o Ghidra:
+#   analise: Ghidra headless -> analysis/ (artifact + cache)
+#   apk:     traducao x86->C -> CMake/NDK -> Gradle -> APK arm64
+# O celular so dispara e baixa o artifact; o build roda no GitHub.
 #
 # Entradas:
 #   - release privado chamado "input" com o asset PES2015.exe
-#   - este repo com game.toml (hash do exe) e globals.toml
+#   - este repo com game.toml (hash do exe), globals.toml e o patch do kit
 
 on:
   workflow_dispatch:
@@ -31,7 +33,8 @@ permissions:
 env:
   # Fixe um commit do kit para build reprodutivel (mude junto com o cache).
   KIT_REPO: https://github.com/veritr1x/recomp-kit
-  KIT_REF: main
+  KIT_REF: 4a7da07447e59f02491484c17e4b35543f50f3dd
+  KIT_PATCH: docs/experimentos/jumptable-01520e90-experimental.patch
   GHIDRA_VERSION: "12.1.3"
   GHIDRA_HOME: ${{ github.workspace }}/ghidra
   NDK_VERSION: "27.2.12479018"
@@ -39,9 +42,13 @@ env:
   EXE_ASSET: PES2015.exe
 
 jobs:
-  apk:
+  # ---------------------------------------------------------------------------
+  # 1) Analise: roda uma vez por SHA. Se falhar depois, "Re-run failed jobs"
+  #    reaproveita o artifact e nao refaz o Ghidra.
+  # ---------------------------------------------------------------------------
+  analise:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 150
 
     steps:
       - name: Checkout
@@ -59,7 +66,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      # ---------------- Ghidra ----------------
       - name: Cache Ghidra
         id: ghidra-cache
         uses: actions/cache@v4
@@ -90,27 +96,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: pip-${{ hashFiles('.github/workflows/build-apk.yml') }}
+          key: pip-analise-${{ hashFiles('.github/workflows/build-apk.yml') }}
 
-      # ---------------- Android SDK / NDK ----------------
-      - name: Instalar Android SDK + NDK (manual, nao depende do action quebrado)
-        run: |
-          set -euo pipefail
-          mkdir -p cmdline-tools
-          cd cmdline-tools
-          curl -sSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o cct.zip
-          unzip -q cct.zip && mv cmdline-tools latest
-          mkdir -p /opt/android-sdk/cmdline-tools && mv latest /opt/android-sdk/cmdline-tools/
-          cd ..
-          export ANDROID_SDK_ROOT=/opt/android-sdk
-          export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$PATH"
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;37.0.0" "ndk;${NDK_VERSION}"
-          test -f "${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}/build/cmake/android.toolchain.cmake"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-
-      # ---------------- Kit (tradutor + runtime) ----------------
+      # ---------------- Kit (so o setup.py do Ghidra) ----------------
       - name: Clonar recomp-kit
         run: |
           set -euo pipefail
@@ -177,6 +165,127 @@ jobs:
             echo "::error::listing suspeito: poucas funcoes exportadas"
             exit 1
           fi
+          du -sh analysis | sed 's/^/analysis: /'
+
+      # Artifact sempre publicado: sobrevive a falha do job 2 e permite
+      # "Re-run failed jobs" sem repetir o Ghidra.
+      - name: Publicar analysis
+        uses: actions/upload-artifact@v4
+        with:
+          name: analysis-pes2015
+          path: analysis/
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # 2) Traducao + compilacao + APK. Usa o patch experimental da jump table.
+  # ---------------------------------------------------------------------------
+  apk:
+    needs: analise
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-apk-${{ hashFiles('.github/workflows/build-apk.yml') }}
+
+      # ---------------- Android SDK / NDK ----------------
+      - name: Instalar Android SDK + NDK (manual, nao depende do action quebrado)
+        run: |
+          set -euo pipefail
+          mkdir -p cmdline-tools
+          cd cmdline-tools
+          curl -sSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o cct.zip
+          unzip -q cct.zip && mv cmdline-tools latest
+          mkdir -p /opt/android-sdk/cmdline-tools && mv latest /opt/android-sdk/cmdline-tools/
+          cd ..
+          export ANDROID_SDK_ROOT=/opt/android-sdk
+          export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;37.0.0" "ndk;${NDK_VERSION}"
+          test -f "${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      # ---------------- Kit (tradutor + runtime) ----------------
+      - name: Clonar recomp-kit
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$KIT_REF" "$KIT_REPO" kit
+          git -C kit rev-parse --short HEAD | sed 's/^/kit commit: /'
+
+      - name: Corrigir setup.py - remover -noanalysis (permite Ghidra criar funcoes)
+        run: |
+          set -euo pipefail
+          sed -i 's/-noanalysis//' kit/tools/setup.py
+          echo "Patched kit/tools/setup.py; verify:"
+          grep -n "noanalysis" kit/tools/setup.py || echo "  OK: -noanalysis removed"
+
+      # Experimento documentado em docs/diagnostico-jumptable-01520e90.md.
+      # Pin do kit garante que o patch aplica no mesmo commit em que foi testado.
+      - name: Aplicar patch da jump table 01520e90
+        run: |
+          set -euo pipefail
+          git -C kit apply --check "$GITHUB_WORKSPACE/$KIT_PATCH"
+          git -C kit apply "$GITHUB_WORKSPACE/$KIT_PATCH"
+          git -C kit diff --stat
+
+      - name: Dependencias do tradutor
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --require-hashes --only-binary=:all: -r kit/requirements.lock
+
+      # ---------------- Executavel ----------------
+      - name: Baixar PES2015.exe do release privado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p original
+          if ! gh release view "$EXE_RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Release '$EXE_RELEASE_TAG' nao existe. Veja o README (gh release create/upload)."
+            exit 1
+          fi
+          gh release download "$EXE_RELEASE_TAG" --pattern "$EXE_ASSET" --dir original --clobber
+          ls -l original
+
+      - name: Conferir sha256 contra o game.toml
+        run: |
+          set -euo pipefail
+          actual=$(sha256sum "original/$EXE_ASSET" | cut -d' ' -f1)
+          expected=$(grep -E '^sha256' game.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          echo "esperado: $expected"
+          echo "obtido:   $actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::sha256 diferente do game.toml; exe errado ou modificado."
+            exit 1
+          fi
+
+      # ---------------- Listings vindos do job 1 ----------------
+      - name: Baixar analysis do job de analise
+        uses: actions/download-artifact@v4
+        with:
+          name: analysis-pes2015
+          path: analysis
+
+      - name: Conferir listings baixados
+        run: |
+          set -euo pipefail
+          test -f analysis/decompiled/PES2015.exe/functions.tsv
+          rows=$(( $(wc -l < analysis/decompiled/PES2015.exe/functions.tsv) - 1 ))
+          echo "funcoes no artifact: $rows"
+          du -sh analysis | sed 's/^/analysis: /'
 
       # ---------------- Traducao + compilacao ----------------
       - name: Traduzir e compilar o APK
