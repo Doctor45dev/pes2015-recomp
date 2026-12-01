@@ -1,0 +1,127 @@
+name: diagnostico-tabela-pes2015
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diagnostico:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar bibliotecas de leitura PE e x86
+        run: python -m pip install --disable-pip-version-check capstone==5.0.9 pefile==2024.8.26
+      - name: Baixar e analisar trechos do executavel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pes-diagnostico
+          gh release download input --pattern PES2015.exe --dir /tmp/pes-diagnostico
+          python - /tmp/pes-diagnostico/PES2015.exe --config game.toml <<'PYDIAG'
+          import argparse
+          import hashlib
+          import struct
+          from pathlib import Path
+          
+          import capstone
+          import pefile
+          
+          p = argparse.ArgumentParser()
+          p.add_argument('exe')
+          p.add_argument('--config', required=True)
+          p.add_argument('--function', type=lambda x: int(x, 0), default=0x01520e40)
+          p.add_argument('--site', type=lambda x: int(x, 0), default=0x01520e90)
+          p.add_argument('--table', type=lambda x: int(x, 0), default=0x0223c738)
+          a = p.parse_args()
+          
+          import re
+          cfg = Path(a.config).read_text(encoding='utf-8')
+          m = re.search(r'^sha256\s*=\s*"([0-9a-fA-F]{64})"', cfg, re.M)
+          if not m:
+              raise SystemExit('ERRO: sha256 nao encontrado em game.toml')
+          exe = Path(a.exe).read_bytes()
+          digest = hashlib.sha256(exe).hexdigest()
+          if digest.lower() != m.group(1).lower():
+              raise SystemExit('ERRO: sha256 do executavel nao corresponde ao game.toml')
+          print('SHA256 verificado:', digest)
+          pe = pefile.PE(data=exe)
+          base = pe.OPTIONAL_HEADER.ImageBase
+          print('PE: machine=%04x image_base=%08x image_size=%x' % (pe.FILE_HEADER.Machine, base, pe.OPTIONAL_HEADER.SizeOfImage))
+          if pe.FILE_HEADER.Machine != 0x14c:
+              raise SystemExit('ERRO: esperado executavel x86 de 32 bits')
+          print('Secoes (VA inicio..fim, dados do arquivo, flags):')
+          for s in pe.sections:
+              name = s.Name.rstrip(b'\0').decode('ascii', 'replace')
+              start = base + s.VirtualAddress
+              end = start + max(s.Misc_VirtualSize, s.SizeOfRawData)
+              print('  %s %08x..%08x raw=%x virtual=%x flags=%08x' % (name, start, end, s.SizeOfRawData, s.Misc_VirtualSize, s.Characteristics))
+          
+          def section_for(va):
+              rva = va - base
+              for s in pe.sections:
+                  if s.VirtualAddress <= rva < s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData):
+                      return s
+              return None
+          
+          def description(va):
+              s = section_for(va)
+              if not s:
+                  return 'fora das secoes'
+              name = s.Name.rstrip(b'\0').decode('ascii', 'replace')
+              rel = va - base - s.VirtualAddress
+              file_backed = rel < s.SizeOfRawData
+              return '%s %s %s' % (name, 'executavel' if s.Characteristics & 0x20000000 else 'nao-executavel', 'dados-no-arquivo' if file_backed else 'area-virtual-sem-dados')
+          
+          def read_va(va, length):
+              s = section_for(va)
+              if not s:
+                  raise SystemExit('ERRO: VA %08x fora das secoes' % va)
+              rel = va - base - s.VirtualAddress
+              if rel < 0 or rel + length > s.SizeOfRawData:
+                  raise SystemExit('ERRO: bytes %08x..%08x nao estao inteiramente no arquivo (%s)' % (va, va + length, description(va)))
+              start = s.PointerToRawData + rel
+              data = exe[start:start + length]
+              if len(data) != length:
+                  raise SystemExit('ERRO: arquivo truncado')
+              return data
+          
+          print('Funcao:', '%08x' % a.function, description(a.function))
+          print('Site:', '%08x' % a.site, description(a.site))
+          print('Base:', '%08x' % a.table, description(a.table))
+          if a.site < a.function or a.site - a.function > 0x1000:
+              raise SystemExit('ERRO: distancia inesperada entre funcao e site')
+          md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+          md.skipdata = True
+          n = a.site - a.function + 0x50
+          print('\nDisassembly da funcao ate depois do site:')
+          found = False
+          for ins in md.disasm(read_va(a.function, n), a.function):
+              if ins.address == a.site:
+                  found = True
+              print('%s%08x  %-24s %s %s' % ('>>> ' if ins.address == a.site else '    ', ins.address, ins.bytes.hex(' '), ins.mnemonic, ins.op_str))
+          if not found:
+              print('AVISO: site nao apareceu como limite de instrucao no disassembly linear; disassembly a partir do site:')
+              for ins in md.disasm(read_va(a.site, 16), a.site):
+                  print('    %08x  %-24s %s %s' % (ins.address, ins.bytes.hex(' '), ins.mnemonic, ins.op_str))
+          print('\nPrimeiros 32 dwords a partir da base (little-endian):')
+          s = section_for(a.table)
+          if s is None:
+              raise SystemExit('ERRO: base da tabela fora das secoes')
+          rel = a.table - base - s.VirtualAddress
+          if rel >= s.SizeOfRawData:
+              print('A base esta em area virtual sem dados no arquivo; loader inicializa em zero.')
+          else:
+              count = min(32, (s.SizeOfRawData - rel) // 4)
+              if count == 0:
+                  print('Menos de 4 bytes restantes na secao.')
+              else:
+                  data = read_va(a.table, count * 4)
+                  for i in range(count):
+                      target = struct.unpack_from('<I', data, i * 4)[0]
+                      print('  [%02d] %08x: %08x  %s' % (i, a.table + 4 * i, target, description(target)))
+          print('\nDiagnostico concluido; nenhum APK foi compilado.')
+          PYDIAG
