@@ -1,0 +1,103 @@
+diff --git a/tools/recomp/tests/test_jumptables.py b/tools/recomp/tests/test_jumptables.py
+index 6da8d28..fcc485b 100644
+--- a/tools/recomp/tests/test_jumptables.py
++++ b/tools/recomp/tests/test_jumptables.py
+@@ -99,6 +99,33 @@ def test_pre_scaled_byte_offsets_use_unaligned_dword_table():
+     assert (base, base + 8) in tr.table_ranges
+ 
+ 
++def test_reloaded_argument_index_keeps_lea_bound_and_skips_prefix_slots():
++    """PES 2015's switch checks arg-2, then reloads arg for the table index.
++
++    Slots 0 and 1 are deliberately non-target data (0x29 and zero); the guard
++    proves only indices 2..17 reach the dispatch. This is the observed
++    `MOV EDX,[EBP+0xc]; LEA ECX,[EDX-2]; CMP ECX,15; JA default; MOV
++    EAX,[EBP+0xc]; JMP [EAX*4+TABLE]` shape.
++    """
++    lines = [(0x00, "MOV EDX,dword ptr [EBP + 0xc]"),
++             (0x03, "LEA ECX,dword ptr [EDX + -0x2]"),
++             (0x06, "CMP ECX,0xf"),
++             (0x09, "JA 0x%08x" % (FN + 0x70)),
++             (0x0e, "MOV EAX,dword ptr [EBP + 0xc]"),
++             (0x11, "JMP dword ptr [EAX*0x4 + 0x%x]" % TABLE),
++             (0x70, "RET")]
++    targets = [FN + 0x20 + 4 * k for k in range(16)]
++    lines.extend((0x20 + 4 * k, "RET") for k in range(16))
++    entries = {0: 0x29, 1: 0}
++    entries.update({k + 2: target for k, target in enumerate(targets)})
++
++    decoded, tr = decode(lines, table(entries))
++
++    assert decoded == targets
++    assert (FN, FN + 0x11) not in tr.table_sites_inferred
++    assert (TABLE + 8, TABLE + 72) in tr.table_ranges
++
++
+ def test_unscaled_static_field_is_not_assumed_to_be_a_table():
+     targets, tr = decode([(0, "JMP dword ptr [EAX + 0x%x]" % TABLE), (0x10, "RET")],
+                          {TABLE: 0x12345678, TABLE + 4: FN + 0x10})
+diff --git a/tools/recomp/translate.py b/tools/recomp/translate.py
+index d623b7a..0a2a1d0 100644
+--- a/tools/recomp/translate.py
++++ b/tools/recomp/translate.py
+@@ -3648,6 +3648,50 @@ class Translator(object):
+             "jump table at %08x: entry %d -> %08x is not an instruction boundary"
+             % (ins.addr, k, target or 0))
+ 
++    def reloaded_stack_index_bound(self, fn, load, src):
++        """Recover a LEA/CMP bound when the same EBP argument is reloaded.
++
++        MSVC can compare a transformed copy of an argument (for example,
++        `LEA ECX,[EDX-2]; CMP ECX,15; JA default`) and then reload the
++        untransformed argument into the jump-index register.  Match only an
++        identical EBP-relative dword load, with no call, frame-base change, or
++        intervening memory write that could invalidate the equivalence.
++        """
++        if not (src.kind == "mem" and src.size == 32 and src.base == 5
++                and src.index is None):
++            return None
++        for prior in range(load - 1, max(-1, load - 16), -1):
++            ins = fn.insns[prior]
++            if ins.mnem == "CALL" or self.writes_reg32(ins, src.base):
++                return None
++            if ins.ops:
++                try:
++                    dst = parse_operand(ins.ops[0])
++                except TranslateError:
++                    return None
++                if (dst.kind == "mem" and ins.mnem not in ("CMP", "TEST", "PUSH")
++                        and ins.mnem not in JCC):
++                    return None
++            if ins.mnem not in ("MOV", "MOVZX", "MOVSX") or len(ins.ops) != 2:
++                continue
++            try:
++                dst, prior_src = parse_operand(ins.ops[0]), parse_operand(ins.ops[1])
++            except TranslateError:
++                return None
++            same_slot = (prior_src.kind == "mem" and prior_src.size == src.size
++                         and prior_src.base == src.base and prior_src.index == src.index
++                         and prior_src.scale == src.scale and prior_src.disp == src.disp)
++            if dst.kind != "reg" or not same_slot:
++                continue
++            for cmp_index in range(prior + 1, load):
++                if fn.insns[cmp_index].mnem != "CMP":
++                    continue
++                bound = self.lea_bound_here(fn, cmp_index, dst.reg)
++                if bound is not None:
++                    return bound
++            return None
++        return None
++
+     def index_source(self, fn, i, idx_reg):
+         """How the JMP's index register was produced.
+ 
+@@ -3680,6 +3724,9 @@ class Translator(object):
+                     count = self.stack_slot_bound(fn, j, src)
+                     if count is not None:
+                         return ("bounded", count)
++                    alias = self.reloaded_stack_index_bound(fn, j, src)
++                    if alias is not None:
++                        return ("bounded_offset", alias)
+                 if (dst.kind == "reg" and dst.reg == idx_reg and src.kind == "mem"
+                         and src.size == 8 and src.index is None
+                         and src.base is not None and src.disp):
