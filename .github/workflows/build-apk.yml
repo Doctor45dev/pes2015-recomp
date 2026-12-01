@@ -113,7 +113,8 @@ jobs:
       - name: Corrigir setup.py - remover -noanalysis (permite Ghidra criar funcoes)
         run: |
           set -euo pipefail
-          sed -i 's/-noanalysis//' kit/tools/setup.py
+          # Remove o argumento inteiro: deixar "" faz o Ghidra importar o cwd (kit/).
+          sed -i 's/"-noanalysis", *//' kit/tools/setup.py
           echo "Patched kit/tools/setup.py; verify:"
           grep -n "noanalysis" kit/tools/setup.py || echo "  OK: -noanalysis removed"
 
@@ -238,7 +239,8 @@ jobs:
       - name: Corrigir setup.py - remover -noanalysis (permite Ghidra criar funcoes)
         run: |
           set -euo pipefail
-          sed -i 's/-noanalysis//' kit/tools/setup.py
+          # Remove o argumento inteiro: deixar "" faz o Ghidra importar o cwd (kit/).
+          sed -i 's/"-noanalysis", *//' kit/tools/setup.py
           echo "Patched kit/tools/setup.py; verify:"
           grep -n "noanalysis" kit/tools/setup.py || echo "  OK: -noanalysis removed"
 
