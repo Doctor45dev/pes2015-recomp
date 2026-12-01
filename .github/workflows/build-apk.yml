@@ -175,11 +175,19 @@ jobs:
 
       # Artifact sempre publicado: sobrevive a falha do job 2 e permite
       # "Re-run failed jobs" sem repetir o Ghidra.
-      - name: Publicar analysis
+      # Empacota em tar: o upload-artifact@v4 estoura a pilha com milhares
+      # de arquivos pequenos (listings do Ghidra).
+      - name: Empacotar analysis
+        run: |
+          set -euo pipefail
+          tar -C . -cf analysis-pes2015.tar analysis
+          du -sh analysis-pes2015.tar | sed 's/^/tar: /'
+
+      - name: Publicar analysis (tar)
         uses: actions/upload-artifact@v4
         with:
           name: analysis-pes2015
-          path: analysis/
+          path: analysis-pes2015.tar
           if-no-files-found: error
           retention-days: 14
 
@@ -289,7 +297,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: analysis-pes2015
-          path: analysis
+          path: .
+
+      - name: Desempacotar analysis
+        run: |
+          set -euo pipefail
+          tar -xf analysis-pes2015.tar
+          rm analysis-pes2015.tar
 
       - name: Conferir listings baixados
         run: |
