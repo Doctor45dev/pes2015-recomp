@@ -6,7 +6,7 @@
 [game]
 id = "pes2015"
 name = "Pro Evolution Soccer 2015"
-app_name = "PES 2015 Recomp"
+app_name = "PES2015-Recomp"
 bundle_id = "dev.recomp.pes2015"
 executable = "PES2015.exe"
 sha256 = "eecc44bf51d77d6e42557d114f52607c402faa6859c50b24a17c5db6957a6074"
