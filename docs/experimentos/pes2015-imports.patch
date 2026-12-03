@@ -1,0 +1,364 @@
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index e5a8386..c0edc0c 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -3,7 +3,7 @@
+ set(POP_RUNTIME_SOURCES
+   memory.cpp loader.cpp imports.cpp imports_cs.cpp cpu.cpp thunks.cpp seh.cpp msvc_eh.cpp crt_core.cpp crt_strings.cpp crt_math.cpp crt_stdio.cpp crt_startup.cpp crt_cpp.cpp profile.cpp kernel32.cpp kernel32_wide.cpp
+   resources.cpp oleaut32.cpp mods_seam.cpp user32.cpp user32_wide.cpp user32_vcl.cpp user32_static.cpp
+-  misc.cpp misc_dlls.cpp comctl32.cpp gdi32.cpp gdi32_draw.cpp gdi32_text.cpp gdi32_truetype.cpp msimg32.cpp
++  misc.cpp misc_dlls.cpp pes2015_imports.cpp comctl32.cpp gdi32.cpp gdi32_draw.cpp gdi32_text.cpp gdi32_truetype.cpp msimg32.cpp
+   media_foundation.cpp layout.cpp interp.cpp discovery.cpp)
+ 
+ # The faces the runtime's GDI draws Windows' own UI fonts with
+diff --git a/runtime/imports.cpp b/runtime/imports.cpp
+index 2755a31..8aa56da 100644
+--- a/runtime/imports.cpp
++++ b/runtime/imports.cpp
+@@ -1045,6 +1045,7 @@ void imports_init() {
+     kernel32_wide_register();
+     oleaut32_register();
+     misc_dlls_register();
++    pes2015_register();
+     extern void msvc_eh_register();
+     msvc_eh_register();
+     crt_register();
+diff --git a/runtime/imports.h b/runtime/imports.h
+index acf6613..e02720d 100644
+--- a/runtime/imports.h
++++ b/runtime/imports.h
+@@ -98,6 +98,9 @@ ImportCallObserver imports_set_call_observer_get(void);
+ void imports_init();
+ void oleaut32_register();
+ void misc_dlls_register();
++// PES 2015's shim batch: the imports that need a service this runtime does not
++// have (Steam, network, PSAPI, PIX annotations, a crypto context).
++void pes2015_register();
+ void comctl32_register();
+ void media_foundation_register();
+ 
+diff --git a/runtime/pes2015_imports.cpp b/runtime/pes2015_imports.cpp
+new file mode 100644
+index 0000000..4a34ef0
+--- /dev/null
++++ b/runtime/pes2015_imports.cpp
+@@ -0,0 +1,319 @@
++// pes2015_imports.cpp - PES 2015 (PC, x86-32, DirectX 9): the imports that need
++// a service this runtime deliberately does not have.
++//
++// The kit's rule is that every shim implements a Win32 contract and nothing else
++// (runtime/README.md), so each entry reports what a machine without that service
++// reports instead of pretending the call succeeded:
++//
++//   Steam / encrypted-app ticket   the client is not running. SteamAPI_Init
++//                                  fails and the interface getters return null,
++//                                  so the title takes its offline path. A
++//                                  "success" stub here is worse: it hands back
++//                                  a null interface that the first call then
++//                                  dereferences.
++//   WinHTTP, Winsock, IPHLPAPI,
++//   WLAN                           there is no network stack.
++//   Advapi32 crypto                a deterministic generator (see below).
++//   PSAPI, IMM32, D3DPERF_*        no instrumentation, no input-method editor.
++//   D3DXSaveTextureToFileA         no file writer for a surface.
++//
++// Argument counts are the real stdcall pops because imports_dispatch pops them:
++// a wrong count corrupts the guest stack, which is worse than a wrong value.
++//
++// Not here, on purpose:
++//   DSOUND ordinals, oleaut32/wsock32 ordinals   the kit already owns the object
++//     (dx/dsound.cpp, oleaut32.cpp) and only the ordinal binding is missing, so
++//     a stub would replace working code with a "no device" answer.
++
++#include "imports.h"
++#include "win32.h"
++#include <cstring>
++
++namespace {
++
++// ---------------------------------------------------------------------------
++// Return idioms
++// ---------------------------------------------------------------------------
++void no(X86 *c) {
++    set_eax(c, 0);
++}
++void yes(X86 *c) {
++    set_eax(c, 1);
++}
++void e_fail(X86 *c) {
++    set_eax(c, 0x80004005u);
++}
++void error_unsupported(X86 *c) {
++    set_eax(c, 1); // ERROR_INVALID_FUNCTION
++}
++
++// ---------------------------------------------------------------------------
++// KERNEL32: the interlocked pair the title's own atomics use, and the pointer
++// cookie. The baton serialises guest threads, but a guest thread running free
++// beside the baton holder may touch the same word, so these go through x86.h's
++// LOCK helpers rather than a plain read-modify-write.
++// ---------------------------------------------------------------------------
++void k32_interlocked_compare_exchange(X86 *c) {
++    // (pDest, Exchange, Comparand): swap in Exchange only if *pDest == Comparand.
++    set_eax(c, recomp_lock_cmpxchg32(arg(c, 0), arg(c, 2), arg(c, 1)));
++}
++void k32_interlocked_exchange_add(X86 *c) {
++    set_eax(c, recomp_lock_xadd32(arg(c, 0), arg(c, 1)));
++}
++// EncodePointer/DecodePointer exist to hide a pointer from an attacker without
++// changing it for the owner. Identity is a valid cookie: it is its own inverse.
++void k32_encode_pointer(X86 *c) {
++    set_eax(c, arg(c, 0));
++}
++void k32_decode_pointer(X86 *c) {
++    set_eax(c, arg(c, 0));
++}
++// The guest code is translated C compiled for arm64; the x86 dispatch the title
++// does on these answers only selects a code path, and every path is translated.
++// Answering 0 keeps it on the generic one.
++void k32_processor_feature_absent(X86 *c) {
++    set_eax(c, 0);
++}
++void k32_heap_set_information(X86 *c) {
++    set_eax(c, 1);
++}
++void k32_priority_boost_accepted(X86 *c) {
++    set_eax(c, 1);
++}
++void k32_ideal_processor(X86 *c) {
++    set_eax(c, 1); // previous ideal processor
++}
++void k32_cancel_io(X86 *c) {
++    // Nothing is queued: the completion ports here run to completion before the
++    // call returns, so cancelling the outstanding I/O of a file is a no-op that
++    // succeeds.
++    set_eax(c, 1);
++}
++
++// ---------------------------------------------------------------------------
++// Steam: not running.
++//
++// SteamAPI_RestartAppIfNecessary returning 0 is "not launched by the client,
++// carry on". SteamAPI_Init returning 0 is "no client": the title reads that as
++// offline and never asks for an interface. The getters answer null anyway, so a
++// caller that ignores the Init result does not get a fake vtable to call.
++// ---------------------------------------------------------------------------
++void steam_missing(X86 *c) {
++    set_eax(c, 0);
++}
++
++// ---------------------------------------------------------------------------
++// WinHTTP / Winsock / IPHLPAPI / WLAN: no stack.
++//
++// A handle-returning call answers NULL, which is what every caller checks
++// before the next call in the chain; the rest answer the API's own failure.
++// ---------------------------------------------------------------------------
++void winhttp_no_handle(X86 *c) {
++    set_eax(c, 0);
++}
++void winhttp_false(X86 *c) {
++    set_eax(c, 0);
++}
++void winhttp_platform_supported(X86 *c) {
++    set_eax(c, 1); // WinHttpCheckPlatform: the API itself is present.
++}
++void iphlpapi_error(X86 *c) {
++    set_eax(c, 1); // ERROR_INVALID_FUNCTION: no adapter answers.
++}
++void wlan_open_no_service(X86 *c) {
++    // (dwClientVersion, pReserved, pdwNegotiatedVersion, phClientHandle)
++    const uint32_t negotiated = arg(c, 2);
++    if (negotiated && gm_valid(negotiated, 4))
++        wr32(negotiated, 0);
++    const uint32_t handle_out = arg(c, 3);
++    if (handle_out && gm_valid(handle_out, 4))
++        wr32(handle_out, 0);
++    set_eax(c, 1062); // ERROR_SERVICE_NOT_ACTIVE
++}
++void wlan_close(X86 *c) {
++    set_eax(c, 0); // ERROR_SUCCESS
++}
++void wlan_query_not_found(X86 *c) {
++    set_eax(c, 1168); // ERROR_NOT_FOUND
++}
++void wlan_free_memory(X86 *c) {
++    (void)c; // the runtime never handed the caller a block to free
++}
++
++// ---------------------------------------------------------------------------
++// PSAPI / IMM32
++// ---------------------------------------------------------------------------
++void psapi_false(X86 *c) {
++    set_eax(c, 0);
++}
++void imm_no_context(X86 *c) {
++    set_eax(c, 0); // previous HIMC: none, there is no input-method editor.
++}
++
++// ---------------------------------------------------------------------------
++// D3D9 PIX annotations. A release title still calls them; they are markers for
++// a GPU capture, and there is none.
++// ---------------------------------------------------------------------------
++void d3dperf_event(X86 *c) {
++    set_eax(c, 0); // colour/int result the caller ignores
++}
++void d3dperf_void(X86 *c) {
++    (void)c;
++}
++
++// ---------------------------------------------------------------------------
++// Advapi32 crypto: a context that exists and a deterministic generator.
++//
++// Nothing here protects a secret: the bytes the title asks for seed its own
++// identifiers, and a fixed sequence keeps a run reproducible. CryptGenRandom is
++// allowed to fail on a real machine, but the title treats that as fatal, while
++// the sequence below never is.
++// ---------------------------------------------------------------------------
++void crypt_acquire_context(X86 *c) {
++    // (HCRYPTPROV *phProv, szContainer, szProvider, dwProvType, dwFlags)
++    const uint32_t prov = arg(c, 0);
++    if (prov && gm_valid(prov, 4))
++        wr32(prov, 0x0BADC0DEu);
++    set_eax(c, 1);
++}
++void crypt_release_context(X86 *c) {
++    set_eax(c, 1);
++}
++void crypt_gen_random(X86 *c) {
++    const uint32_t length = arg(c, 1);
++    const uint32_t buffer = arg(c, 2);
++    if (!length || !buffer)
++        return;
++    if (!gm_valid(buffer, length)) {
++        set_eax(c, 0); // ERROR_INVALID_PARAMETER: the caller's buffer is not ours.
++        return;
++    }
++    static uint32_t state = 0x9E3779B9u;
++    for (uint32_t i = 0; i < length; ++i) {
++        state ^= state << 13;
++        state ^= state >> 17;
++        state ^= state << 5;
++        wr8(buffer + i, static_cast<uint8_t>(state));
++    }
++    set_eax(c, 1);
++}
++
++// ---------------------------------------------------------------------------
++// D3DX9: writing a surface to a file is a debugging aid.
++// ---------------------------------------------------------------------------
++void d3dx_save_texture(X86 *c) {
++    set_eax(c, 0x88760B59u); // D3DXERR_INVALIDDATA
++}
++
++// ---------------------------------------------------------------------------
++// WinMM: timeGetSystemTime fills MMTIME with the system time in milliseconds.
++// ---------------------------------------------------------------------------
++void winmm_system_time(X86 *c) {
++    const uint32_t out = arg(c, 0);
++    if (!out || !gm_valid(out, 16))
++        return;
++    wr32(out + 0, 1); // TIME_MS
++    wr32(out + 4, 0); // u
++    wr32(out + 8, static_cast<uint32_t>(host_micros() / 1000u));
++    wr32(out + 12, 0);
++}
++
++const ImportShim shims[] = {
++    // ---- KERNEL32 --------------------------------------------------------
++    {"kernel32.dll", "InterlockedCompareExchange", 3, k32_interlocked_compare_exchange},
++    {"kernel32.dll", "InterlockedExchangeAdd", 2, k32_interlocked_exchange_add},
++    {"kernel32.dll", "EncodePointer", 1, k32_encode_pointer},
++    {"kernel32.dll", "DecodePointer", 1, k32_decode_pointer},
++    {"kernel32.dll", "IsProcessorFeaturePresent", 1, k32_processor_feature_absent},
++    {"kernel32.dll", "HeapSetInformation", 4, k32_heap_set_information},
++    {"kernel32.dll", "SetThreadPriorityBoost", 2, k32_priority_boost_accepted},
++    {"kernel32.dll", "SetProcessPriorityBoost", 2, k32_priority_boost_accepted},
++    {"kernel32.dll", "SetThreadIdealProcessor", 2, k32_ideal_processor},
++    {"kernel32.dll", "CancelIo", 1, k32_cancel_io},
++
++    // ---- STEAM -----------------------------------------------------------
++    {"steam_api.dll", "SteamAPI_Init", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamAPI_Shutdown", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamAPI_RunCallbacks", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamAPI_RestartAppIfNecessary", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamAPI_RegisterCallback", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamAPI_UnregisterCallback", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamAPI_RegisterCallResult", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamAPI_UnregisterCallResult", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamAPI_WriteMiniDump", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamAPI_SetMiniDumpComment", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamUser", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamUtils", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamApps", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamFriends", ARGC_CDECL, steam_missing},
++    {"steam_api.dll", "SteamClient", ARGC_CDECL, steam_missing},
++
++    {"sdkencryptedappticket.dll", "SteamEncryptedAppTicket_BDecryptTicket", ARGC_CDECL,
++     steam_missing},
++    {"sdkencryptedappticket.dll", "SteamEncryptedAppTicket_BIsTicketForApp", ARGC_CDECL,
++     steam_missing},
++    {"sdkencryptedappticket.dll", "SteamEncryptedAppTicket_GetTicketSteamID", ARGC_CDECL,
++     steam_missing},
++    {"sdkencryptedappticket.dll", "SteamEncryptedAppTicket_GetUserVariableData", ARGC_CDECL,
++     steam_missing},
++
++    // ---- WINHTTP ---------------------------------------------------------
++    {"winhttp.dll", "WinHttpOpen", 5, winhttp_no_handle},
++    {"winhttp.dll", "WinHttpConnect", 4, winhttp_no_handle},
++    {"winhttp.dll", "WinHttpOpenRequest", 7, winhttp_no_handle},
++    {"winhttp.dll", "WinHttpSendRequest", 7, winhttp_false},
++    {"winhttp.dll", "WinHttpAddRequestHeaders", 4, winhttp_false},
++    {"winhttp.dll", "WinHttpReceiveResponse", 2, winhttp_false},
++    {"winhttp.dll", "WinHttpReadData", 4, winhttp_false},
++    {"winhttp.dll", "WinHttpQueryDataAvailable", 2, winhttp_false},
++    {"winhttp.dll", "WinHttpQueryHeaders", 6, winhttp_false},
++    {"winhttp.dll", "WinHttpSetOption", 4, winhttp_false},
++    {"winhttp.dll", "WinHttpSetStatusCallback", 4, winhttp_no_handle},
++    {"winhttp.dll", "WinHttpCloseHandle", 1, winhttp_false},
++    {"winhttp.dll", "WinHttpCrackUrl", 4, winhttp_false},
++    {"winhttp.dll", "WinHttpCheckPlatform", 0, winhttp_platform_supported},
++
++    // ---- IPHLPAPI --------------------------------------------------------
++    {"iphlpapi.dll", "GetAdaptersInfo", 2, iphlpapi_error},
++    {"iphlpapi.dll", "GetAdaptersAddresses", 5, iphlpapi_error},
++    {"iphlpapi.dll", "GetNetworkParams", 2, iphlpapi_error},
++    {"iphlpapi.dll", "GetIpAddrTable", 3, iphlpapi_error},
++    {"iphlpapi.dll", "GetIpForwardTable", 3, iphlpapi_error},
++    {"iphlpapi.dll", "GetIfEntry", 1, iphlpapi_error},
++    {"iphlpapi.dll", "GetBestInterface", 2, iphlpapi_error},
++    {"iphlpapi.dll", "AddIPAddress", 5, iphlpapi_error},
++    {"iphlpapi.dll", "DeleteIPAddress", 1, iphlpapi_error},
++    {"iphlpapi.dll", "ConvertInterfaceLuidToGuid", 2, iphlpapi_error},
++
++    // ---- WLANAPI ---------------------------------------------------------
++    {"wlanapi.dll", "WlanOpenHandle", 4, wlan_open_no_service},
++    {"wlanapi.dll", "WlanCloseHandle", 2, wlan_close},
++    {"wlanapi.dll", "WlanQueryInterface", 7, wlan_query_not_found},
++    {"wlanapi.dll", "WlanFreeMemory", 1, wlan_free_memory},
++
++    // ---- PSAPI / IMM32 ---------------------------------------------------
++    {"psapi.dll", "GetProcessMemoryInfo", 3, psapi_false},
++    {"imm32.dll", "ImmAssociateContext", 2, imm_no_context},
++
++    // ---- D3D9 PIX annotations --------------------------------------------
++    {"d3d9.dll", "D3DPERF_BeginEvent", 2, d3dperf_event},
++    {"d3d9.dll", "D3DPERF_EndEvent", 0, d3dperf_event},
++    {"d3d9.dll", "D3DPERF_SetMarker", 2, d3dperf_void},
++    {"d3d9.dll", "D3DPERF_SetOptions", 1, d3dperf_void},
++
++    // ---- ADVAPI32 crypto -------------------------------------------------
++    {"advapi32.dll", "CryptAcquireContextW", 5, crypt_acquire_context},
++    {"advapi32.dll", "CryptAcquireContextA", 5, crypt_acquire_context},
++    {"advapi32.dll", "CryptReleaseContext", 2, crypt_release_context},
++    {"advapi32.dll", "CryptGenRandom", 3, crypt_gen_random},
++
++    // ---- D3DX9 / WINMM ---------------------------------------------------
++    {"d3dx9_43.dll", "D3DXSaveTextureToFileA", 4, d3dx_save_texture},
++    {"winmm.dll", "timeGetSystemTime", 2, winmm_system_time},
++};
++
++} // namespace
++
++void pes2015_register() {
++    imports_register(shims, sizeof shims / sizeof shims[0]);
++}
