@@ -1,0 +1,12 @@
+# Globais curados do PES 2015.
+#
+# Vazio de propósito: o runtime lê a memória e a descoberta
+# (RECOMP_DISCOVERY) aponta o que falta. Cada entrada aqui é uma promessa de
+# layout — só adicione quando um endereço for confirmado contra o jogo
+# original, senão o recomp passa a ler um offset errado em silêncio.
+#
+# Exemplo (descomente e preencha quando confirmar):
+#
+# [globals.frame_clock]
+# addr = 0x00000000
+# size = 4

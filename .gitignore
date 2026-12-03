@@ -1,0 +1,17 @@
+# Binários e saídas de build — nunca versionar.
+original/
+analysis/
+build/
+*.apk
+*.aab
+
+# Ambientes locais
+.venv/
+__pycache__/
+*.pyc
+
+# Ruído de SO/editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
