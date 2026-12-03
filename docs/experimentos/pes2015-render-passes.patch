@@ -1,0 +1,542 @@
+diff --git a/host/gpu/vulkan/d3d9_vulkan.cpp b/host/gpu/vulkan/d3d9_vulkan.cpp
+index 2bcd1ac..29a19e2 100644
+--- a/host/gpu/vulkan/d3d9_vulkan.cpp
++++ b/host/gpu/vulkan/d3d9_vulkan.cpp
+@@ -1705,6 +1705,161 @@ class VkRenderer final : public D9Backend {
+         end_pass();
+         return begin_pass(t, false, nullptr, false, 0, false, 0);
+     }
++    // The pass as a VkRenderPass, for a device whose Vulkan has no dynamic
++    // rendering (native_dynamic_rendering() false: a 1.0/1.1 driver without
++    // VK_KHR_dynamic_rendering, which is what the Mali driver on MT6768 is).
++    // Every image stays in VK_IMAGE_LAYOUT_GENERAL on both paths, so the pass
++    // only groups the attachments; the barriers this backend already records
++    // keep the ordering, and the dependency below is the belt to that braces.
++    // Load operations are part of the render pass, so they are part of its key;
++    // pipeline creation puts the pass handle in its own key as well.
++    bool begin_pass_render_pass(const VkRenderingAttachmentInfo *colors, uint32_t ncolor,
++                                const VkRenderingAttachmentInfo &depth, bool clear_color,
++                                bool clear_depth, bool clear_stencil) {
++        bool resolve = false;
++        for (uint32_t i = 0; i < ncolor; ++i)
++            if (colors[i].resolveImageView)
++                resolve = true;
++        const bool has_depth = pass_depth_view_ != VK_NULL_HANDLE;
++        uint64_t key = 1469598103934665603ull;
++        key = mix(key, ncolor);
++        key = mix(key, pass_samples_);
++        key = mix(key, (clear_color ? 1u : 0u) | (clear_depth ? 2u : 0u) | (clear_stencil ? 4u : 0u));
++        key = mix(key, resolve ? 1u : 0u);
++        for (uint32_t i = 0; i < ncolor; ++i)
++            key = mix(key, uint64_t(pass_formats_[i]));
++        if (has_depth)
++            key = mix(key, uint64_t(depth_format_) + 0x100000u);
++        VkRenderPass rp = VK_NULL_HANDLE;
++        auto rp_it = render_passes_.find(key);
++        if (rp_it != render_passes_.end()) {
++            rp = rp_it->second;
++        } else {
++            VkAttachmentDescription att[10] = {};
++            uint32_t color_at[4] = {}, resolve_at[4] = {}, depth_at = 0, n = 0;
++            for (uint32_t i = 0; i < ncolor; ++i) {
++                VkAttachmentDescription &a = att[n];
++                a.format = pass_formats_[i];
++                a.samples = VkSampleCountFlagBits(pass_samples_);
++                a.loadOp = (i == 0 && clear_color) ? VK_ATTACHMENT_LOAD_OP_CLEAR
++                                                   : VK_ATTACHMENT_LOAD_OP_LOAD;
++                a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++                a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++                a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++                a.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
++                a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
++                color_at[i] = n++;
++            }
++            if (resolve) {
++                // The resolve target is written whole by the subpass, so its own
++                // load operation is meaningless.
++                for (uint32_t i = 0; i < ncolor; ++i) {
++                    VkAttachmentDescription &a = att[n];
++                    a.format = pass_formats_[i];
++                    a.samples = VK_SAMPLE_COUNT_1_BIT;
++                    a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++                    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++                    a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++                    a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++                    a.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
++                    a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
++                    resolve_at[i] = n++;
++                }
++            }
++            if (has_depth) {
++                VkAttachmentDescription &a = att[n];
++                a.format = depth_format_;
++                a.samples = VkSampleCountFlagBits(pass_samples_);
++                a.loadOp = clear_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
++                a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++                a.stencilLoadOp =
++                    clear_stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
++                a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
++                a.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
++                a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
++                depth_at = n++;
++            }
++            VkAttachmentReference color_ref[4] = {}, resolve_ref[4] = {};
++            for (uint32_t i = 0; i < ncolor; ++i) {
++                color_ref[i].attachment = color_at[i];
++                color_ref[i].layout = VK_IMAGE_LAYOUT_GENERAL;
++                resolve_ref[i].attachment = resolve ? resolve_at[i] : VK_ATTACHMENT_UNUSED;
++                resolve_ref[i].layout = VK_IMAGE_LAYOUT_GENERAL;
++            }
++            VkAttachmentReference depth_ref{};
++            depth_ref.attachment = has_depth ? depth_at : VK_ATTACHMENT_UNUSED;
++            depth_ref.layout = VK_IMAGE_LAYOUT_GENERAL;
++            VkSubpassDescription sp{};
++            sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
++            sp.colorAttachmentCount = ncolor;
++            sp.pColorAttachments = color_ref;
++            sp.pResolveAttachments = resolve ? resolve_ref : nullptr;
++            sp.pDepthStencilAttachment = has_depth ? &depth_ref : nullptr;
++            VkSubpassDependency dep{};
++            dep.srcSubpass = VK_SUBPASS_EXTERNAL;
++            dep.dstSubpass = 0;
++            dep.srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++            dep.dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++            dep.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++            dep.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++            VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
++            ci.attachmentCount = n;
++            ci.pAttachments = att;
++            ci.subpassCount = 1;
++            ci.pSubpasses = &sp;
++            ci.dependencyCount = 1;
++            ci.pDependencies = &dep;
++            if (vkCreateRenderPass(vk_, &ci, nullptr, &rp) != VK_SUCCESS) {
++                fprintf(stderr, "d3d9 vulkan: render pass creation failed\n");
++                return false;
++            }
++            render_passes_[key] = rp;
++        }
++        // A framebuffer names the views of this pass, so its life is the frame
++        // that references it: it goes through graves_ like every other resource
++        // this backend hands to a recorded command buffer. (Caching it across
++        // frames would outlive the image views it names.)
++        VkImageView views[10] = {};
++        uint32_t nv = 0;
++        for (uint32_t i = 0; i < ncolor; ++i)
++            views[nv++] = colors[i].imageView;
++        if (resolve)
++            for (uint32_t i = 0; i < ncolor; ++i)
++                views[nv++] = colors[i].resolveImageView;
++        if (has_depth)
++            views[nv++] = pass_depth_view_;
++        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
++        fi.renderPass = rp;
++        fi.attachmentCount = nv;
++        fi.pAttachments = views;
++        fi.width = pass_width_;
++        fi.height = pass_height_;
++        fi.layers = 1;
++        VkFramebuffer fb = VK_NULL_HANDLE;
++        if (vkCreateFramebuffer(vk_, &fi, nullptr, &fb) != VK_SUCCESS) {
++            fprintf(stderr, "d3d9 vulkan: framebuffer creation failed\n");
++            return false;
++        }
++        bury(cur_->serial, [this, fb] { vkDestroyFramebuffer(vk_, fb, nullptr); });
++        VkClearValue clear[10] = {};
++        uint32_t nc = 0;
++        for (uint32_t i = 0; i < ncolor; ++i)
++            clear[nc++].color = colors[i].clearValue.color;
++        if (resolve)
++            for (uint32_t i = 0; i < ncolor; ++i)
++                clear[nc++].color = colors[i].clearValue.color;
++        if (has_depth)
++            clear[nc++].depthStencil = depth.clearValue.depthStencil;
++        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
++        bi.renderPass = rp;
++        bi.framebuffer = fb;
++        bi.renderArea = {{0, 0}, {pass_width_, pass_height_}};
++        bi.clearValueCount = nc;
++        bi.pClearValues = clear;
++        vkCmdBeginRenderPass(cur_->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
++        pass_rp_ = rp;
++        return true;
++    }
+     bool begin_pass(const HostD9Target &t, bool clear_color, const float *rgba, bool clear_depth,
+                     float z, bool clear_stencil, uint32_t stencil) {
+         begin_frame();
+@@ -1805,7 +1960,13 @@ class VkRenderer final : public D9Backend {
+             ri.pStencilAttachment = &stencil_att;
+         }
+         pass_color_count_ = ncolor;
+-        vkCmdBeginRendering(cur_->cb, &ri);
++        pass_rp_ = VK_NULL_HANDLE;
++        if (dev_->native_dynamic_rendering()) {
++            vkCmdBeginRendering(cur_->cb, &ri);
++        } else if (!begin_pass_render_pass(colors, ncolor, depth, clear_color, clear_depth,
++                                           clear_stencil)) {
++            return false;
++        }
+         in_pass_ = true;
+         pass_slot_ = -1;
+         es_ = EncoderState{};
+@@ -1817,8 +1978,12 @@ class VkRenderer final : public D9Backend {
+         if (!in_pass_)
+             return;
+         end_query_slot();
+-        vkCmdEndRendering(cur_->cb);
++        if (dev_->native_dynamic_rendering())
++            vkCmdEndRendering(cur_->cb);
++        else
++            vkCmdEndRenderPass(cur_->cb);
+         in_pass_ = false;
++        pass_rp_ = VK_NULL_HANDLE;
+         memset(&pass_target_, 0, sizeof pass_target_);
+         for (auto &c : pass_color_)
+             c = nullptr;
+@@ -2016,6 +2181,10 @@ class VkRenderer final : public D9Backend {
+         for (int i = 0; i < 4; ++i)
+             key = mix(key, (uint64_t)pass_formats_[i] + 1000 * (uint64_t)i);
+         key = mix(key, pass_depth_view_ ? depth_format_ : 0);
++        // The render pass carries the load operations and the resolve targets, so
++        // two passes that look alike to the state above can still need different
++        // pipelines. On the dynamic-rendering path this is always 0.
++        key = mix(key, uint64_t(pass_rp_));
+         uint64_t bkey =
+             p.blend ? (1ull | (uint64_t)rs[RS_SRCBLEND] << 1 | (uint64_t)rs[RS_DESTBLEND] << 5 |
+                        (uint64_t)rs[RS_BLENDOP] << 9 |
+@@ -2140,7 +2309,12 @@ class VkRenderer final : public D9Backend {
+             pr.stencilAttachmentFormat = depth_format_;
+         }
+         VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+-        gp.pNext = &pr;
++        // On the render pass path the pipeline is built against the pass, and
++        // Vulkan forbids VkPipelineRenderingCreateInfo alongside one.
++        if (dev_->native_dynamic_rendering())
++            gp.pNext = &pr;
++        else
++            gp.renderPass = pass_rp_;
+         gp.stageCount = 2;
+         gp.pStages = stages;
+         gp.pVertexInputState = &vi;
+@@ -2671,6 +2845,10 @@ class VkRenderer final : public D9Backend {
+     uint32_t pass_color_count_ = 0;
+     Tex *pass_depth_tex_ = nullptr;
+     VkImageView pass_depth_view_ = VK_NULL_HANDLE;
++    // Classic render passes, for a device without dynamic rendering: the pass
++    // handle the pipelines are built against, and the caches behind it.
++    VkRenderPass pass_rp_ = VK_NULL_HANDLE;
++    std::unordered_map<uint64_t, VkRenderPass> render_passes_;
+     uint32_t pass_width_ = 0, pass_height_ = 0, pass_samples_ = 1;
+     float pass_scale_ = 1.0f;
+     int pass_slot_ = -1;
+diff --git a/host/gpu/vulkan/vulkan_device.cpp b/host/gpu/vulkan/vulkan_device.cpp
+index 5725a01..6b542bc 100644
+--- a/host/gpu/vulkan/vulkan_device.cpp
++++ b/host/gpu/vulkan/vulkan_device.cpp
+@@ -167,13 +167,13 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create() {
+     if (has_dev("VK_KHR_portability_subset"))
+         dev_ext.push_back("VK_KHR_portability_subset");
+     d->core13_ = d->props_.apiVersion >= VK_API_VERSION_1_3 && app.apiVersion >= VK_API_VERSION_1_3;
+-    if (!d->core13_) {
+-        if (!has_dev("VK_KHR_dynamic_rendering")) {
+-            fprintf(stderr, "gpu/vulkan: device lacks dynamic rendering\n");
+-            return nullptr;
+-        }
++    // Dynamic rendering is core in 1.3 and the KHR extension below it. A 1.0/1.1
++    // device without the extension (the Mali driver on MT6768, for one) still
++    // runs: the D3D9 renderer describes the same attachments as a VkRenderPass
++    // instead of refusing to start.
++    d->dynamic_rendering_ = d->core13_ || has_dev("VK_KHR_dynamic_rendering");
++    if (!d->core13_ && d->dynamic_rendering_)
+         dev_ext.push_back("VK_KHR_dynamic_rendering");
+-    }
+ 
+     VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+@@ -210,7 +210,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create() {
+             d->full_subgroups_ = true;
+         }
+         f2.pNext = &f13;
+-    } else {
++    } else if (d->dynamic_rendering_) {
+         fdr.dynamicRendering = VK_TRUE;
+         f2.pNext = &fdr;
+     }
+@@ -237,9 +237,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create() {
+         vkCmdBeginRendering = vkCmdBeginRenderingKHR;
+         vkCmdEndRendering = vkCmdEndRenderingKHR;
+     }
+-    if (!vkCmdBeginRendering) {
+-        fprintf(stderr, "gpu/vulkan: no dynamic rendering entry points\n");
+-        return nullptr;
++    if (d->dynamic_rendering_ && (!vkCmdBeginRendering || !vkCmdEndRendering)) {
++        // Advertised but not loadable (volk does not alias KHR onto core names on
++        // every loader). The render pass path covers it, so this is a note.
++        fprintf(stderr, "gpu/vulkan: dynamic rendering advertised but not loadable; "
++                        "using render passes\n");
++        d->dynamic_rendering_ = false;
+     }
+     vkGetDeviceQueue(d->device_, family, 0, &d->queue_);
+     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+diff --git a/host/gpu/vulkan/vulkan_device.h b/host/gpu/vulkan/vulkan_device.h
+index 9cc8295..dde4428 100644
+--- a/host/gpu/vulkan/vulkan_device.h
++++ b/host/gpu/vulkan/vulkan_device.h
+@@ -99,6 +99,12 @@ class VulkanDevice final : public Device {
+     bool native_core13() const {
+         return core13_;
+     }
++    // True when vkCmdBeginRendering may be used. False on a 1.0/1.1 device
++    // without VK_KHR_dynamic_rendering, where renderers describe their
++    // attachments as a VkRenderPass instead.
++    bool native_dynamic_rendering() const {
++        return dynamic_rendering_;
++    }
+     // Submits `cb` on the device's queue, behind the transfers the device has
+     // pending, so it runs before any command buffer committed after it.
+     bool submit_native(VkCommandBuffer cb, VkFence fence);
+@@ -164,6 +170,9 @@ class VulkanDevice final : public Device {
+         Format pass_formats[2] = {Format::BGRA8, Format::R8};
+         int pass_color_count = 1;
+         bool pass_depth = false;
++        // The classic render pass this recording is inside, when the device has
++        // no dynamic rendering; pipelines bind against it.
++        VkRenderPass pass_rp = VK_NULL_HANDLE;
+         Binding buffers[8];
+         TexBinding textures[4];
+         bool bindings_dirty = true;
+@@ -223,6 +232,9 @@ class VulkanDevice final : public Device {
+     void reap_loop();
+     void create_descriptor_pool(Cmd &c);
+     void end_passes(Cmd &c);
++    // The attachments of `pass` as a cached VkRenderPass + VkFramebuffer, for a
++    // device without dynamic rendering. Records the begin into cmd.buffer.
++    bool begin_classic_pass(Cmd &cmd, const RenderPass &pass, int w, int h);
+     void queue_present(Cmd &c);
+     VkShaderModule module(const std::string &name);
+     VkPipeline variant_for(Cmd &c);
+@@ -266,6 +278,8 @@ class VulkanDevice final : public Device {
+     bool anisotropy_ = false;
+     VkPhysicalDeviceFeatures enabled_features_{};
+     bool core13_ = false;
++    // vkCmdBeginRendering is available (core 1.3 or VK_KHR_dynamic_rendering).
++    bool dynamic_rendering_ = false;
+     bool full_subgroups_ = false; // computeFullSubgroups enabled
+     bool failed_ = false;
+     bool trace_ = false;     // RECOMP_GPU_TRACE=1
+@@ -287,6 +301,12 @@ class VulkanDevice final : public Device {
+     // Submitted and not yet retired, in submission order (the reaper's queue).
+     std::deque<Submission> submitted_;
+     std::vector<Grave> graves_;
++    // Classic render passes for a device without dynamic rendering: one pass per
++    // (formats, samples, load/store) and one framebuffer per (pass, targets).
++    // Both live for the device's life: a framebuffer names a target's view, and
++    // a texture id is never reused, so a stale entry is never picked again.
++    std::unordered_map<uint64_t, VkRenderPass> rp_cache_;
++    std::unordered_map<uint64_t, VkFramebuffer> fb_cache_;
+     // Retired textures kept for reuse by create_texture (mutex_ held); see recycle().
+     std::deque<Tex> spare_textures_;
+     uint64_t spare_bytes_ = 0;
+diff --git a/host/gpu/vulkan/vulkan_pipeline.cpp b/host/gpu/vulkan/vulkan_pipeline.cpp
+index 62729b8..28cfa2a 100644
+--- a/host/gpu/vulkan/vulkan_pipeline.cpp
++++ b/host/gpu/vulkan/vulkan_pipeline.cpp
+@@ -249,9 +249,12 @@ VkPipeline VulkanDevice::variant_for(Cmd &c) {
+     if (fit == families_.end())
+         return VK_NULL_HANDLE;
+     Family &f = fit->second;
+-    const uint64_t vkey = uint64_t(c.topology) | uint64_t(c.cull) << 2 |
+-                          uint64_t(c.depth.compare) << 4 | uint64_t(c.depth.write) << 8 |
+-                          uint64_t(c.pass_depth) << 9;
++    uint64_t vkey = uint64_t(c.topology) | uint64_t(c.cull) << 2 |
++                    uint64_t(c.depth.compare) << 4 | uint64_t(c.depth.write) << 8 |
++                    uint64_t(c.pass_depth) << 9;
++    // On the render pass path a variant belongs to the pass it was built against
++    // (load operations and resolve targets live there). It stays 0 otherwise.
++    vkey = (vkey ^ uint64_t(reinterpret_cast<uintptr_t>(c.pass_rp))) * 1099511628211ull;
+     auto vit = f.variants.find(vkey);
+     if (vit != f.variants.end())
+         return vit->second;
+@@ -311,7 +314,12 @@ VkPipeline VulkanDevice::variant_for(Cmd &c) {
+     ri.pColorAttachmentFormats = formats;
+     ri.depthAttachmentFormat = c.pass_depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED;
+     VkGraphicsPipelineCreateInfo gci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+-    gci.pNext = &ri;
++    // Vulkan forbids VkPipelineRenderingCreateInfo on a pipeline built against a
++    // render pass, so only one of the two is set.
++    if (dynamic_rendering_)
++        gci.pNext = &ri;
++    else
++        gci.renderPass = c.pass_rp;
+     gci.stageCount = 2;
+     gci.pStages = stages;
+     gci.pVertexInputState = &vi;
+@@ -371,6 +379,138 @@ int VulkanDevice::thread_execution_width(Pipeline p) {
+ 
+ // ------------------------------------------------------------------ passes
+ 
++// The attachments of one pass, described as a VkRenderPass + VkFramebuffer.
++// Used when the device has no dynamic rendering: a Vulkan 1.0/1.1 driver without
++// VK_KHR_dynamic_rendering (the Mali driver on MT6768, for one). Images stay in
++// GENERAL on both paths, so the pass only groups the attachments and the
++// barriers this file already records keep the ordering; the dependency below is
++// the belt to that braces. Load/store operations are part of the render pass, so
++// they are part of its key, and the pass handle is part of the pipeline key.
++bool VulkanDevice::begin_classic_pass(Cmd &cmd, const RenderPass &pass, int w, int h) {
++    VkImageView views[3] = {};
++    VkAttachmentDescription att[3] = {};
++    VkAttachmentReference color_ref[2] = {};
++    VkAttachmentReference depth_ref{};
++    uint32_t count = 0;
++    uint64_t key = 1469598103934665603ull;
++    auto fold = [](uint64_t h, uint64_t v) { return (h ^ v) * 1099511628211ull; };
++    for (int i = 0; i < pass.color_count; ++i) {
++        auto t = textures_.find(pass.color[i].texture.id);
++        if (t == textures_.end())
++            return false;
++        const Tex &tex = t->second;
++        VkAttachmentDescription &a = att[count];
++        a.format = vk_format(tex.desc.format);
++        a.samples = VK_SAMPLE_COUNT_1_BIT;
++        a.loadOp = load_op(pass.color[i].load);
++        a.storeOp = store_op(pass.color[i].store);
++        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++        a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++        a.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
++        a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
++        views[count] = tex.view;
++        color_ref[i].attachment = count;
++        color_ref[i].layout = VK_IMAGE_LAYOUT_GENERAL;
++        key = fold(key, uint64_t(pass.color[i].texture.id));
++        key = fold(key, uint64_t(a.format) | uint64_t(a.loadOp) << 32 | uint64_t(a.storeOp) << 40);
++        ++count;
++    }
++    const bool has_depth = pass.depth.texture.id != 0;
++    if (has_depth) {
++        auto t = textures_.find(pass.depth.texture.id);
++        if (t == textures_.end())
++            return false;
++        const Tex &tex = t->second;
++        VkAttachmentDescription &a = att[count];
++        a.format = VK_FORMAT_D32_SFLOAT;
++        a.samples = VK_SAMPLE_COUNT_1_BIT;
++        a.loadOp = load_op(pass.depth.load);
++        a.storeOp = store_op(pass.depth.store);
++        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++        a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++        a.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
++        a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
++        views[count] = tex.view;
++        depth_ref.attachment = count;
++        depth_ref.layout = VK_IMAGE_LAYOUT_GENERAL;
++        key = fold(key, uint64_t(pass.depth.texture.id) | (1ull << 63));
++        ++count;
++    }
++    VkRenderPass rp = VK_NULL_HANDLE;
++    auto it = rp_cache_.find(key);
++    if (it != rp_cache_.end()) {
++        rp = it->second;
++    } else {
++        VkSubpassDescription sp{};
++        sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
++        sp.colorAttachmentCount = uint32_t(pass.color_count);
++        sp.pColorAttachments = color_ref;
++        sp.pDepthStencilAttachment = has_depth ? &depth_ref : nullptr;
++        VkSubpassDependency dep{};
++        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
++        dep.dstSubpass = 0;
++        dep.srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++        dep.dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++        dep.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++        dep.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++        VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
++        ci.attachmentCount = count;
++        ci.pAttachments = att;
++        ci.subpassCount = 1;
++        ci.pSubpasses = &sp;
++        ci.dependencyCount = 1;
++        ci.pDependencies = &dep;
++        if (vkCreateRenderPass(device_, &ci, nullptr, &rp) != VK_SUCCESS) {
++            fprintf(stderr, "gpu/vulkan: render pass creation failed\n");
++            return false;
++        }
++        rp_cache_[key] = rp;
++    }
++    uint64_t fb_key = uint64_t(rp);
++    for (uint32_t i = 0; i < count; ++i)
++        fb_key = fold(fb_key, uint64_t(views[i]));
++    fb_key = fold(fold(fb_key, uint64_t(w)), uint64_t(h));
++    VkFramebuffer fb = VK_NULL_HANDLE;
++    auto fit = fb_cache_.find(fb_key);
++    if (fit != fb_cache_.end()) {
++        fb = fit->second;
++    } else {
++        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
++        fi.renderPass = rp;
++        fi.attachmentCount = count;
++        fi.pAttachments = views;
++        fi.width = uint32_t(w);
++        fi.height = uint32_t(h);
++        fi.layers = 1;
++        if (vkCreateFramebuffer(device_, &fi, nullptr, &fb) != VK_SUCCESS) {
++            fprintf(stderr, "gpu/vulkan: framebuffer creation failed\n");
++            return false;
++        }
++        fb_cache_[fb_key] = fb;
++    }
++    VkClearValue clears[3] = {};
++    uint32_t nc = 0;
++    for (int i = 0; i < pass.color_count; ++i) {
++        for (int k = 0; k < 4; ++k)
++            clears[nc].color.float32[k] = pass.color[i].clear[k];
++        ++nc;
++    }
++    if (has_depth) {
++        clears[nc].depthStencil.depth = pass.depth.clear;
++        clears[nc].depthStencil.stencil = 0;
++        ++nc;
++    }
++    VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
++    bi.renderPass = rp;
++    bi.framebuffer = fb;
++    bi.renderArea = {{0, 0}, {uint32_t(w), uint32_t(h)}};
++    bi.clearValueCount = nc;
++    bi.pClearValues = clears;
++    vkCmdBeginRenderPass(cmd.buffer, &bi, VK_SUBPASS_CONTENTS_INLINE);
++    cmd.pass_rp = rp;
++    return true;
++}
++
+ void VulkanDevice::begin_render_pass(CommandBuffer cb, const RenderPass &pass) {
+     std::lock_guard lock(mutex_);
+     Cmd *c = cmd(cb);
+@@ -418,7 +558,10 @@ void VulkanDevice::begin_render_pass(CommandBuffer cb, const RenderPass &pass) {
+     info.colorAttachmentCount = uint32_t(pass.color_count);
+     info.pColorAttachments = color;
+     info.pDepthAttachment = c->pass_depth ? &depth : nullptr;
+-    vkCmdBeginRendering(c->buffer, &info);
++    if (dynamic_rendering_)
++        vkCmdBeginRendering(c->buffer, &info);
++    else if (!begin_classic_pass(*c, pass, w, h))
++        return;
+     c->in_render = true;
+     c->pass_width = w;
+     c->pass_height = h;
+@@ -434,10 +577,15 @@ void VulkanDevice::begin_render_pass(CommandBuffer cb, const RenderPass &pass) {
+ }
+ 
+ void VulkanDevice::end_passes(Cmd &c) {
+-    if (c.in_render)
+-        vkCmdEndRendering(c.buffer);
++    if (c.in_render) {
++        if (dynamic_rendering_)
++            vkCmdEndRendering(c.buffer);
++        else
++            vkCmdEndRenderPass(c.buffer);
++    }
+     c.in_render = c.in_compute = false;
+     c.bound = VK_NULL_HANDLE;
++    c.pass_rp = VK_NULL_HANDLE;
+ }
+ 
+ void VulkanDevice::end_render_pass(CommandBuffer cb) {
