@@ -229,6 +229,18 @@ jobs:
           path: ~/.cache/pip
           key: pip-apk-${{ hashFiles('.github/workflows/build-apk.yml') }}
 
+      # O runner tem ~14 GB livres e o NDK (1,5 GB) + o SDK + 1679 objetos nao
+      # cabem junto do que a imagem ja traz (SDK/NDK pre-instalados, .NET, CodeQL).
+      # Liberar antes e mais barato que perder 2h45 de traducao por "No space left".
+      - name: Liberar espaco em disco
+        run: |
+          set -euo pipefail
+          echo "antes:"; df -h / | tail -1
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost /opt/ghc 2>/dev/null || true
+          sudo apt-get clean 2>/dev/null || true
+          echo "depois:"; df -h / | tail -1
+
       # ---------------- Android SDK / NDK ----------------
       - name: Instalar Android SDK + NDK (manual, nao depende do action quebrado)
         run: |
@@ -245,6 +257,12 @@ jobs:
           sdkmanager "platform-tools" "platforms;android-36" "build-tools;37.0.0" "ndk;${NDK_VERSION}"
           test -f "${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}/build/cmake/android.toolchain.cmake"
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          # A imagem do runner ja traz ANDROID_HOME=/usr/local/lib/android/sdk.
+          # O Gradle 9 recusa configurar quando ANDROID_HOME e ANDROID_SDK_ROOT
+          # apontam para lugares diferentes ("Several environment variables or
+          # system properties contain different paths to the SDK"), entao os dois
+          # passam a nomear o SDK que este passo instalou.
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       # ---------------- Kit (tradutor + runtime) ----------------
@@ -386,6 +404,7 @@ jobs:
 
       # ---------------- Traducao + compilacao ----------------
       - name: Traduzir e compilar o APK
+        id: build
         run: |
           set -euo pipefail
           args=(--game-dir "$GITHUB_WORKSPACE" --target android --no-install --jobs 4)
@@ -402,6 +421,30 @@ jobs:
         env:
           ALLOW_UNMODELLED: ${{ inputs.allow_unmodelled || 'primeira passada PES 2015' }}
           GEN_CACHED: ${{ steps.gen-cache.outputs.cache-hit }}
+
+      # O actions/cache so salva no post step, e o post step e SKIPPED quando o
+      # job falha - o que aconteceu na primeira execucao: 2h45 de traducao e
+      # compilacao perdidas por um erro de Gradle tres passos depois. Estes dois
+      # passos salvam assim que a compilacao termina, antes de qualquer coisa
+      # que possa falhar depois. continuar-em-erro: um cache que nao cabe nao
+      # pode derrubar o build.
+      - name: Guardar cache da traducao (x86 -> C)
+        if: steps.build.outcome == 'success' && steps.gen-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/recomp/gen
+            build/recomp/symbols.json
+          key: gen-${{ steps.exe.outputs.sha }}-kit${{ env.KIT_REF }}-${{ hashFiles('game.toml', 'globals.toml', 'docs/experimentos/*.patch') }}
+
+      - name: Guardar cache dos objetos do CMake (arm64)
+        if: steps.build.outcome == 'success' && steps.cmake-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/cmake/android
+          key: cmake-${{ steps.exe.outputs.sha }}-kit${{ env.KIT_REF }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('game.toml', 'globals.toml', 'docs/experimentos/*.patch') }}
 
       - name: Localizar APK
         id: apk
