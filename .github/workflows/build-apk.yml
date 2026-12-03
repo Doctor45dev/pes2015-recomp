@@ -41,6 +41,8 @@ env:
   # Caminho de render passes classicos para aparelho sem dynamic rendering
   # (Mali do MT6768 / POCO C65 tem Vulkan 1.1 e nao expoe a extensao).
   KIT_PATCH_RENDER_PASSES: docs/experimentos/pes2015-render-passes.patch
+  # GetFileSizeEx/SetFilePointerEx: o jogo tem um arquivo de 2,1 GB.
+  KIT_PATCH_FILE_IO: docs/experimentos/pes2015-file-io.patch
   GHIDRA_VERSION: "12.1.3"
   GHIDRA_HOME: ${{ github.workspace }}/ghidra
   NDK_VERSION: "27.2.12479018"
@@ -291,6 +293,13 @@ jobs:
           set -euo pipefail
           git -C kit apply --check "$GITHUB_WORKSPACE/$KIT_PATCH_RENDER_PASSES"
           git -C kit apply "$GITHUB_WORKSPACE/$KIT_PATCH_RENDER_PASSES"
+          git -C kit diff --stat
+
+      - name: Aplicar leitura de arquivo de 64 bits
+        run: |
+          set -euo pipefail
+          git -C kit apply --check "$GITHUB_WORKSPACE/$KIT_PATCH_FILE_IO"
+          git -C kit apply "$GITHUB_WORKSPACE/$KIT_PATCH_FILE_IO"
           git -C kit diff --stat
 
       - name: Dependencias do tradutor

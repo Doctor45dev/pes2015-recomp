@@ -33,6 +33,23 @@ entry_points = []
 desktop = "1280x720"
 memory_mb = 1024
 
+# Enderecos que o kit engancha para o laco de frames, o mouse e a camera.
+# Ainda nao foram localizados no PES2015.exe (o primeiro build e sem eles), e o
+# runtime le 0 como "sem hook": nenhuma comparacao de endereco casa, entao o
+# jogo roda sem pacing injetado em vez de nao compilar. Preencher quando o
+# Ghidra achar cada um.
+[hooks]
+frame_clock_begin = 0
+frame_clock_wait = 0
+frame_clock_wait_clamp = 0
+frame_clock_clamp_deadline = 0
+frame_clock_wait_deadline = 0
+cursor_surface_ptrs = []
+mouse_vtable = 0
+mouse_device_ptr = 0
+mouse_device_right = 0
+camera = 0
+
 [d3d9.adapter]
 vendor_id = 0x1002
 device_id = 0x1638

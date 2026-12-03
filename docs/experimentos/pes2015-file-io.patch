@@ -1,0 +1,110 @@
+diff --git a/runtime/kernel32.cpp b/runtime/kernel32.cpp
+index 5fcddc3..916aa17 100644
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -971,6 +971,95 @@ void k_GetFileSize(X86 *c) {
+     set_eax(c, (uint32_t)st.size);
+ }
+ 
++// ---- 64-bit file positions ------------------------------------------------
++// PES 2015 ships a 2.1 GB archive (Data/dt36.cpk), so the 32-bit GetFileSize and
++// SetFilePointer above cannot address it: the title imports both Ex forms.
++void k_GetFileSizeEx(X86 *c) {
++    HObj *o = handle_get(arg(c, 0), H_FILE);
++    const uint32_t out = arg(c, 1);
++    if (!o) {
++        set_last_error(ERROR_INVALID_HANDLE_);
++        set_eax(c, 0);
++        return;
++    }
++    if (!out || !gm_valid(out, 8)) {
++        set_last_error(ERROR_INVALID_HANDLE_);
++        set_eax(c, 0);
++        return;
++    }
++    OsStat st{};
++    if (os_fd_stat(o->fd, &st) != 0) {
++        set_eax(c, 0);
++        return;
++    }
++    wr32(out, (uint32_t)st.size);
++    wr32(out + 4, (uint32_t)(st.size >> 32));
++    set_eax(c, 1);
++}
++
++// SetFilePointerEx(hFile, LARGE_INTEGER distance, PLARGE_INTEGER new, method):
++// five dwords on the stack, because the distance arrives as a 64-bit value.
++void k_SetFilePointerEx(X86 *c) {
++    HObj *o = handle_get(arg(c, 0), H_FILE);
++    const int64_t distance =
++        (int64_t)((uint64_t)arg(c, 1) | ((uint64_t)arg(c, 2) << 32));
++    const uint32_t out = arg(c, 3);
++    const uint32_t method = arg(c, 4);
++    if (!o) {
++        set_last_error(ERROR_INVALID_HANDLE_);
++        set_eax(c, 0);
++        return;
++    }
++    const int whence = method == 1 ? OS_SEEK_CUR : method == 2 ? OS_SEEK_END : OS_SEEK_SET;
++    const int64_t pos = os_fd_seek(o->fd, distance, whence);
++    if (pos < 0) {
++        set_last_error(ERROR_ACCESS_DENIED_);
++        set_eax(c, 0);
++        return;
++    }
++    if (out && gm_valid(out, 8)) {
++        wr32(out, (uint32_t)pos);
++        wr32(out + 4, (uint32_t)((uint64_t)pos >> 32));
++    }
++    set_eax(c, 1);
++}
++
++// GetFileInformationByHandle(): BY_HANDLE_FILE_INFORMATION is 52 bytes. Only the
++// attribute word, the write time and the size are meaningful here; the volume
++// serial and file index are left zero, which no caller uses as an identity
++// because every file lives in one profile.
++void k_GetFileInformationByHandle(X86 *c) {
++    HObj *o = handle_get(arg(c, 0), H_FILE);
++    const uint32_t out = arg(c, 1);
++    if (!o) {
++        set_last_error(ERROR_INVALID_HANDLE_);
++        set_eax(c, 0);
++        return;
++    }
++    if (!out || !gm_valid(out, 52)) {
++        set_eax(c, 0);
++        return;
++    }
++    OsStat st{};
++    if (os_fd_stat(o->fd, &st) != 0) {
++        set_eax(c, 0);
++        return;
++    }
++    memset(g_mem + out, 0, 52);
++    uint32_t attr = st.is_dir ? FILE_ATTRIBUTE_DIRECTORY_ : FILE_ATTRIBUTE_ARCHIVE_;
++    if (st.is_readonly)
++        attr |= FILE_ATTRIBUTE_READONLY_;
++    wr32(out + 0, attr);
++    // FILETIME counts 100 ns ticks from 1601-01-01.
++    const int64_t ft = ((int64_t)st.mtime + 11644473600ll) * 10000000ll;
++    wr32(out + 20, (uint32_t)ft);              // ftLastWriteTime
++    wr32(out + 24, (uint32_t)((uint64_t)ft >> 32));
++    wr32(out + 32, (uint32_t)(st.size >> 32)); // nFileSizeHigh
++    wr32(out + 36, (uint32_t)st.size);         // nFileSizeLow
++    wr32(out + 40, 1);                         // nNumberOfLinks
++    set_eax(c, 1);
++}
++
+ void k_CloseHandle(X86 *c) {
+     if (!win32_close_handle(arg(c, 0))) {
+         set_last_error(ERROR_INVALID_HANDLE_);
+@@ -5866,6 +5955,9 @@ const ImportShim g_kernel32_shims[] = {
+     {"KERNEL32.dll", "WriteFile", 5, k_WriteFile},
+     {"KERNEL32.dll", "SetFilePointer", 4, k_SetFilePointer},
+     {"KERNEL32.dll", "GetFileSize", 2, k_GetFileSize},
++    {"KERNEL32.dll", "GetFileSizeEx", 2, k_GetFileSizeEx},
++    {"KERNEL32.dll", "SetFilePointerEx", 5, k_SetFilePointerEx},
++    {"KERNEL32.dll", "GetFileInformationByHandle", 2, k_GetFileInformationByHandle},
+     {"KERNEL32.dll", "CloseHandle", 1, k_CloseHandle},
+     {"KERNEL32.dll", "FlushFileBuffers", 1, k_FlushFileBuffers},
+     {"KERNEL32.dll", "SetEndOfFile", 1, k_SetEndOfFile},
