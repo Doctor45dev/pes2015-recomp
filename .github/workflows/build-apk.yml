@@ -38,6 +38,9 @@ env:
   # Lote de imports do PES 2015 (Steam/rede/PSAPI/PIX/crypto). Escrito contra o
   # KIT_REF acima e verificado com `git apply --check` naquele commit.
   KIT_PATCH_IMPORTS: docs/experimentos/pes2015-imports.patch
+  # Caminho de render passes classicos para aparelho sem dynamic rendering
+  # (Mali do MT6768 / POCO C65 tem Vulkan 1.1 e nao expoe a extensao).
+  KIT_PATCH_RENDER_PASSES: docs/experimentos/pes2015-render-passes.patch
   GHIDRA_VERSION: "12.1.3"
   GHIDRA_HOME: ${{ github.workspace }}/ghidra
   NDK_VERSION: "27.2.12479018"
@@ -279,6 +282,15 @@ jobs:
           set -euo pipefail
           git -C kit apply --check "$GITHUB_WORKSPACE/$KIT_PATCH_IMPORTS"
           git -C kit apply "$GITHUB_WORKSPACE/$KIT_PATCH_IMPORTS"
+          git -C kit diff --stat
+
+      # Sem isto o APK nao abre no aparelho alvo: o renderer exigia dynamic
+      # rendering, que o driver da Mali-G52 do MT6768 nao tem.
+      - name: Aplicar caminho de render passes (Vulkan 1.1 sem dynamic rendering)
+        run: |
+          set -euo pipefail
+          git -C kit apply --check "$GITHUB_WORKSPACE/$KIT_PATCH_RENDER_PASSES"
+          git -C kit apply "$GITHUB_WORKSPACE/$KIT_PATCH_RENDER_PASSES"
           git -C kit diff --stat
 
       - name: Dependencias do tradutor
